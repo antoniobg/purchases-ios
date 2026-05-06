@@ -1,0 +1,62 @@
+{
+  "scan_metadata": {
+    "repository": "purchases-ios",
+    "branch": "cursor/at-rest-security-review-a13d",
+    "scan_date": "2026-05-06T23:06:58Z",
+    "scan_type": "at-rest-security-review"
+  },
+  "findings": [
+    {
+      "severity": "medium",
+      "location": "Purchases/Caching/RCDeviceCache.m:101-133, 213-237, 286-292",
+      "description": "The SDK stores sensitive subscriber data — including PII such as email, phone number, display name, push tokens, advertising identifiers (IDFA/IDFV), purchaser info (subscription status, entitlements, purchase history), and app user IDs — in plaintext NSUserDefaults. NSUserDefaults stores data as unencrypted plist files on disk and provides no data-at-rest protection. This data should be stored in the iOS Keychain, which provides hardware-backed encryption.",
+      "impact": "An attacker with physical access to the device (forensic extraction, jailbreak), access to an unencrypted iTunes/Finder backup, or a malicious app in a shared app group can read all cached subscriber PII and purchase data. This includes email addresses, phone numbers, display names, advertising identifiers, and full purchase/entitlement history.",
+      "verified": true,
+      "attack_path": "1. User installs app using RevenueCat SDK and sets subscriber attributes (email, phone, name).\n2. SDK caches this PII in NSUserDefaults under keys like `com.revenuecat.userdefaults.subscriberAttributes` and `com.revenuecat.userdefaults.purchaserInfo.<userID>`.\n3. Attacker performs an unencrypted iTunes backup of the device (or gains physical access to jailbroken device).\n4. Attacker reads the app's `Library/Preferences/<bundle-id>.plist` file from the backup.\n5. All subscriber attributes (email, phone, display name, IDFA, IDFV), purchaser info (subscriptions, entitlements), and user IDs are visible in plaintext.",
+      "evidence": [
+        "Purchases/Caching/RCDeviceCache.m:101-106 — cacheAppUserID stores to UserDefaults",
+        "Purchases/Caching/RCDeviceCache.m:127-133 — cachePurchaserInfo stores full purchaser info as NSData in UserDefaults",
+        "Purchases/Caching/RCDeviceCache.m:213-237 — storeSubscriberAttributes stores all subscriber attributes in UserDefaults",
+        "Purchases/Caching/RCDeviceCache.m:286-292 — storedAttributesForAllUsers reads/writes grouped attributes dict to UserDefaults",
+        "Purchases/SubscriberAttributes/RCSpecialSubscriberAttributes.h:10-12 — PII attribute keys: $email, $phoneNumber, $displayName",
+        "Purchases/SubscriberAttributes/RCSubscriberAttribute.m:71-78 — asDictionary serializes key+value in plaintext"
+      ],
+      "remediation": "Migrate sensitive subscriber data (PII attributes, purchaser info) from NSUserDefaults to the iOS Keychain using the Security framework (`SecItemAdd`/`SecItemCopyMatching`). At minimum, email, phone number, display name, push tokens, and purchaser info should be stored in Keychain with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` protection class to ensure data-at-rest encryption and exclude from backups. Non-sensitive data like cache timestamps and offering identifiers can remain in UserDefaults.",
+      "poc_video_notes": "PoC video not feasible — requires a physical iOS device with the SDK integrated, creating an unencrypted backup, and examining the plist file. The vulnerability is verified through static code analysis showing all data paths terminate in NSUserDefaults writes."
+    },
+    {
+      "severity": "medium",
+      "location": "Purchases/Misc/RCLogUtils.m:51-58",
+      "description": "The `RCLog()` function unconditionally logs to the system console via `NSLogv()` regardless of whether debug logging is enabled. Unlike `RCDebugLog()` and `RCErrorLog()` which are gated by `RCShouldShowLogs`, `RCLog()` always emits output. Multiple call sites pass sensitive data to `RCLog()` including subscriber attributes (email, phone, display name), app user IDs, full HTTP response bodies, and full HTTP request bodies. On iOS versions prior to 13, system logs are readable by any app. On all versions, logs are accessible via device console, crash aggregation services, and diagnostic reports.",
+      "impact": "Sensitive PII (email, phone, display name) and API data (response bodies, request bodies containing receipts and subscriber attributes) are written to the system log unconditionally. Any process or service with log access can harvest this data. The logging of full HTTP response bodies when JSON parsing fails (e.g., during server errors or MITM) is particularly concerning as it can expose arbitrary server response content.",
+      "verified": true,
+      "attack_path": "1. User integrates SDK and sets subscriber attributes (email, phone number, display name).\n2. On app lifecycle events (foreground/background), SDK calls `syncSubscriberAttributesIfNeeded` which logs unsynced attributes via `RCLog()` (always-on).\n3. `RCPurchases+SubscriberAttributes.m:27-29` logs app user ID and attribute count, then the full attributes dictionary including PII values.\n4. `RCSubscriberAttributesManager.m:187` logs all synced attributes with their values.\n5. Additionally, if a JSON parsing error occurs in `RCHTTPClient.m:131`, the FULL HTTP response body is logged via `RCLog()` which can contain purchaser info or server error details.\n6. On pre-iOS 13 devices, another app can read these logs. On all devices, diagnostic profiles, MDM, or physical access to Console.app can harvest this logged PII.",
+      "evidence": [
+        "Purchases/Misc/RCLogUtils.m:51-58 — RCLog() always calls NSLogv without checking RCShouldShowLogs",
+        "Purchases/Misc/RCLogUtils.m:23-35 — RCDebugLog() IS gated by RCShouldShowLogs (showing the inconsistency)",
+        "Purchases/SubscriberAttributes/RCPurchases+SubscriberAttributes.m:27-29 — RCLog always logs app user ID and unsynced attributes",
+        "Purchases/SubscriberAttributes/RCSubscriberAttributesManager.m:187 — RCLog logs synced attributes with values",
+        "Purchases/Networking/RCHTTPClient.m:130-131 — RCLog logs full response body on JSON parse failure",
+        "Purchases/Networking/RCHTTPClient.m:179 — RCLog logs full request body on JSON serialization failure"
+      ],
+      "remediation": "Gate `RCLog()` behind the same `RCShouldShowLogs` flag used by `RCDebugLog()` and `RCErrorLog()`, or introduce a separate INFO-level flag. At minimum, redact PII from log messages — never log subscriber attribute values, email, phone, or display name. For HTTP body logging (lines 131 and 179 of RCHTTPClient.m), either remove entirely or truncate/redact to avoid leaking full request/response payloads.\n\n```objc\n// RCLogUtils.m — fix: gate RCLog behind debug flag\nvoid RCLog(NSString *format, ...)\n{\n    if (!RCShouldShowLogs)\n        return;\n    va_list args;\n    va_start(args, format);\n    format = [NSString stringWithFormat:@\"[Purchases] - INFO: %@\", format];\n    NSLogv(format, args);\n    va_end(args);\n}\n```",
+      "poc_video_notes": "PoC video not feasible — demonstrating log leakage requires running the SDK in a real iOS app and capturing system logs via Console.app or a secondary monitoring app. The vulnerability is verified through static analysis showing RCLog() unconditionally calls NSLogv() while RCDebugLog() and RCErrorLog() check the flag."
+    },
+    {
+      "severity": "medium",
+      "location": "Purchases/Networking/RCBackend.m:21",
+      "description": "The `RC_HAS_KEY` macro has inverted boolean logic. It is defined as `(dictionary[key] == nil || dictionary[key] != [NSNull null])` which returns TRUE when a key is *absent* from the dictionary (because `nil == nil` is true). The correct logic should use AND: `(dictionary[key] != nil && dictionary[key] != [NSNull null])`. This bug causes the promotional offer signing response parser (lines 404-414) to always enter the error branch even when the server sends a valid `signature_data` response, because `RC_HAS_KEY(offer, @\"signature_error\")` evaluates to TRUE for a missing `signature_error` key. The success code path that extracts the signature, nonce, key_id, and timestamp is effectively dead code.",
+      "impact": "Promotional offer signing through the SDK always fails with a spurious error, even when the RevenueCat backend returns a valid signing response. Users cannot redeem promotional offers through the SDK. This is a denial-of-service for the promotional offers feature. From a security perspective, apps may implement workarounds that bypass proper offer signature validation.",
+      "verified": true,
+      "attack_path": "1. App calls `paymentDiscountForProductDiscount:product:completion:` to sign a promotional offer.\n2. SDK posts to `/offers` endpoint and receives valid response: `{\"offers\": [{\"signature_data\": {\"signature\": \"...\", \"nonce\": \"...\", \"timestamp\": 123}, \"key_id\": \"...\"}]}`.\n3. Code at line 404 evaluates `RC_HAS_KEY(offer, @\"signature_error\")` — since `signature_error` key is absent, `offer[@\"signature_error\"] == nil` is TRUE, so the macro returns TRUE.\n4. Enters error branch at line 405: `offer[@\"signature_error\"][@\"code\"]` returns nil (messaging nil), creates error with nil code/message.\n5. `completion(nil, nil, nil, nil, error)` is called — the valid signature_data is never extracted.\n6. The `else if (RC_HAS_KEY(offer, @\"signature_data\"))` branch (line 406) is unreachable for normal responses.",
+      "evidence": [
+        "Purchases/Networking/RCBackend.m:21 — #define RC_HAS_KEY(dictionary, key) (dictionary[key] == nil || dictionary[key] != [NSNull null])",
+        "Purchases/Networking/RCBackend.m:404 — if (RC_HAS_KEY(offer, @\"signature_error\")) — TRUE when key is absent",
+        "Purchases/Networking/RCBackend.m:406 — else if (RC_HAS_KEY(offer, @\"signature_data\")) — unreachable for valid responses",
+        "Purchases/Networking/RCBackend.m:407-412 — dead code: signature extraction never executes"
+      ],
+      "remediation": "Fix the `RC_HAS_KEY` macro to use logical AND instead of OR:\n\n```objc\n// Before (broken):\n#define RC_HAS_KEY(dictionary, key) (dictionary[key] == nil || dictionary[key] != [NSNull null])\n\n// After (fixed):\n#define RC_HAS_KEY(dictionary, key) (dictionary[key] != nil && dictionary[key] != [NSNull null])\n```\n\nAlternatively, replace the macro usage with explicit nil-checks for clarity:\n\n```objc\nif (offer[@\"signature_error\"] != nil && offer[@\"signature_error\"] != [NSNull null]) {\n    // handle error\n} else if (offer[@\"signature_data\"] != nil && offer[@\"signature_data\"] != [NSNull null]) {\n    // handle success\n}\n```",
+      "poc_video_notes": "PoC video not feasible — requires a live RevenueCat backend returning a real offer signing response. The bug is verified through static analysis of the macro expansion and boolean logic truth table: when dictionary[key] returns nil, `nil == nil` evaluates to TRUE, causing the OR expression to short-circuit to TRUE regardless of the second operand."
+    }
+  ]
+}
